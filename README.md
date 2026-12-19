@@ -1,3 +1,11 @@
+A modified Windows Terminal dev
+<img width="71" height="62" alt="image" src="https://github.com/user-attachments/assets/ef2d1863-2373-4ae1-8203-9cad4a69dbc0" />
+
+<img width="910" height="199" alt="image" src="https://github.com/user-attachments/assets/3cbf0efa-7ee5-4d30-b33c-c8420c062a37" />
+So you could export all your chats , e.g. AI terminal chats, export all at once to a folder, and then feed it in to a tool etc and get feedback etc
+
+
+
 # Windows Terminal: Export All Buffers
 
 A small feature patch for **Windows Terminal 1.25.3131.0** that adds an
