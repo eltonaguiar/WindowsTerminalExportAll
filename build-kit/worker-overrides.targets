@@ -1,0 +1,28 @@
+<Project>
+  <!--
+    MSVC 14.50 lib.exe runs a link pass for .res inputs and defaults to X86 when no
+    /MACHINE is given. Lib items appended inside targets (e.g. the generated .res) do
+    not inherit the ItemDefinitionGroup TargetMachine default from Platform.Common.props,
+    so fill it in right before the Lib task runs.
+  -->
+  <Target Name="WorkerLibMachineOverride" BeforeTargets="Lib">
+    <ItemGroup>
+      <Lib>
+        <TargetMachine Condition="'%(Lib.TargetMachine)' == ''">MachineX64</TargetMachine>
+      </Lib>
+    </ItemGroup>
+  </Target>
+
+  <!--
+    The SDK 26100 XAML compiler crashes with WMC9999 (ArgumentNullException "name") in
+    CompileXamlInternal.CheckIsHybridCppWinRTCx when a XAML page without x:Class (e.g. a
+    ResourceDictionary) is compiled in a project that has XamlCppWinRTLocalAssembly items.
+    These projects are pure C++/WinRT (no C++/CX), so the hybrid check has nothing to do;
+    clear the item list before pass 1 to skip it.
+  -->
+  <Target Name="WorkerClearXamlCppWinRTLocalAssembly" BeforeTargets="MarkupCompilePass1">
+    <ItemGroup>
+      <XamlCppWinRTLocalAssembly Remove="@(XamlCppWinRTLocalAssembly)" />
+    </ItemGroup>
+  </Target>
+</Project>

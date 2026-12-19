@@ -1,0 +1,379 @@
+diff --git a/src/cascadia/TerminalApp/AppActionHandlers.cpp b/src/cascadia/TerminalApp/AppActionHandlers.cpp
+index a48a088..595af34 100644
+--- a/src/cascadia/TerminalApp/AppActionHandlers.cpp
++++ b/src/cascadia/TerminalApp/AppActionHandlers.cpp
+@@ -1178,6 +1178,27 @@ namespace winrt::TerminalApp::implementation
+         }
+     }
+ 
++    void TerminalPage::_HandleExportAllBuffers(const IInspectable& /*sender*/,
++                                               const ActionEventArgs& args)
++    {
++        if (args)
++        {
++            if (const auto& realArgs = args.ActionArgs().try_as<ExportAllBuffersArgs>())
++            {
++                _ExportAllTabs(realArgs.Path());
++                args.Handled(true);
++                return;
++            }
++        }
++
++        // If we didn't have args, or the args weren't ExportAllBuffersArgs (somehow)
++        _ExportAllTabs(L"");
++        if (args)
++        {
++            args.Handled(true);
++        }
++    }
++
+     void TerminalPage::_HandleClearBuffer(const IInspectable& /*sender*/,
+                                           const ActionEventArgs& args)
+     {
+diff --git a/src/cascadia/TerminalApp/TabManagement.cpp b/src/cascadia/TerminalApp/TabManagement.cpp
+index 1fdbcfe..a284044 100644
+--- a/src/cascadia/TerminalApp/TabManagement.cpp
++++ b/src/cascadia/TerminalApp/TabManagement.cpp
+@@ -374,6 +374,146 @@ namespace winrt::TerminalApp::implementation
+         CATCH_LOG();
+     }
+ 
++    // Method Description:
++    // - Exports the contents of the Terminal Buffer of every pane in every
++    //   tab to its own text file, all within a single folder. This is the
++    //   multi-tab equivalent of `_ExportTab`: instead of a save-file dialog
++    //   per tab, the user picks one destination folder (or provides one via
++    //   the action's `path` argument) and one file is written per pane.
++    // Arguments:
++    // - folderpath: folder to write the files to. If empty, a folder picker
++    //   will be displayed.
++    safe_void_coroutine TerminalPage::_ExportAllTabs(winrt::hstring folderpath)
++    {
++        // An arbitrary GUID to associate with this dialog, so it re-opens in
++        // the same path as it was open before. Deliberately distinct from
++        // the single-file export dialog above.
++        static constexpr winrt::guid clientGuidExportAllFolder{ 0x7B3E9A21, 0x4C5D, 0x4E8F, { 0x9A, 0x16, 0x2D, 0x5F, 0x81, 0xC7, 0x3E, 0x90 } };
++
++        try
++        {
++            // Snapshot the tabs up front, so an open/close while the folder
++            // picker is on screen can't invalidate our iteration. Each entry
++            // is (tab title, controls) captured per pane below.
++            std::vector<TerminalApp::Tab> tabs;
++            for (const auto& tab : _tabs)
++            {
++                tabs.emplace_back(tab);
++            }
++
++            auto folder = folderpath;
++            if (folder.empty())
++            {
++                co_await wil::resume_foreground(Dispatcher(), CoreDispatcherPriority::Low);
++                folder = co_await OpenFilePicker(*_hostingHwnd, [](auto&& dialog) {
++                    THROW_IF_FAILED(dialog->SetClientGuid(clientGuidExportAllFolder));
++                    try
++                    {
++                        auto folderShellItem{ winrt::capture<IShellItem>(&SHGetKnownFolderItem, FOLDERID_Downloads, KF_FLAG_DEFAULT, nullptr) };
++                        dialog->SetDefaultFolder(folderShellItem.get());
++                    }
++                    CATCH_LOG(); // non-fatal
++
++                    DWORD flags{};
++                    THROW_IF_FAILED(dialog->GetOptions(&flags));
++                    THROW_IF_FAILED(dialog->SetOptions(flags | FOS_PICKFOLDERS));
++                });
++            }
++            else
++            {
++                folder = winrt::hstring{ wil::ExpandEnvironmentStringsW<std::wstring>(folder.c_str()) };
++            }
++
++            if (folder.empty())
++            {
++                co_return; // user cancelled
++            }
++
++            const std::filesystem::path folderFs{ std::wstring_view{ folder } };
++            std::error_code ec;
++            std::filesystem::create_directories(folderFs, ec);
++
++            std::unordered_set<std::wstring> usedNames;
++            uint32_t exportedCount = 0;
++
++            for (uint32_t tabIndex = 0; tabIndex < tabs.size(); ++tabIndex)
++            {
++                const auto& tab = tabs.at(tabIndex);
++                const auto tabImpl = winrt::get_self<implementation::Tab>(tab);
++                if (!tabImpl || !tabImpl->GetRootPane() || !tabImpl->GetRootPane().get())
++                {
++                    continue;
++                }
++
++                // Collect this tab's terminal panes first, so we know whether
++                // pane suffixes are needed at all.
++                std::vector<TermControl> controls;
++                tabImpl->GetRootPane()->WalkTree([&](const auto& pane) {
++                    if (const auto& control{ pane->GetTerminalControl() })
++                    {
++                        controls.emplace_back(control);
++                    }
++                });
++
++                if (controls.empty())
++                {
++                    continue; // e.g. a settings/markdown/scratchpad tab
++                }
++
++                std::wstring baseName{ tab.Title() };
++                baseName = til::clean_filename(baseName);
++                if (baseName.empty())
++                {
++                    baseName = L"tab";
++                }
++
++                wchar_t indexBuffer[16]{};
++                const auto indexLen = swprintf_s(indexBuffer, L"%03u-", tabIndex + 1);
++                const std::wstring indexPrefix{ indexBuffer, indexBuffer + indexLen };
++
++                for (uint32_t paneIndex = 0; paneIndex < controls.size(); ++paneIndex)
++                {
++                    std::wstring stem = indexPrefix + baseName;
++                    if (controls.size() > 1)
++                    {
++                        wchar_t paneBuffer[24]{};
++                        const auto paneLen = swprintf_s(paneBuffer, L"-pane-%u", paneIndex + 1);
++                        stem.append(paneBuffer, paneBuffer + paneLen);
++                    }
++
++                    // Never overwrite: de-duplicate within this run and
++                    // against whatever is already in the folder.
++                    std::wstring filename = stem + L".txt";
++                    for (uint32_t suffix = 2; usedNames.count(filename) || std::filesystem::exists(folderFs / filename, ec); ++suffix)
++                    {
++                        wchar_t suffixBuffer[16]{};
++                        const auto suffixLen = swprintf_s(suffixBuffer, L"-%u", suffix);
++                        filename = stem;
++                        filename.append(suffixBuffer, suffixBuffer + suffixLen);
++                        filename += L".txt";
++                    }
++                    usedNames.emplace(filename);
++
++                    try
++                    {
++                        const auto buffer = controls.at(paneIndex).ReadEntireBuffer();
++                        til::io::write_utf8_string_to_file_atomic(folderFs / filename, til::u16u8(buffer));
++                        ++exportedCount;
++                    }
++                    CATCH_LOG();
++                }
++            }
++
++            if (exportedCount == 0)
++            {
++                // Nothing to export (no terminal tabs/panes). Match the
++                // single-tab export, which silently no-ops in that case.
++                co_return;
++            }
++        }
++        CATCH_LOG();
++    }
++
+     // Method Description:
+     // - Record the configuration information of the last closed thing .
+     // - Will occasionally prune the list so it doesn't grow infinitely.
+diff --git a/src/cascadia/TerminalApp/TerminalPage.h b/src/cascadia/TerminalApp/TerminalPage.h
+index 10a6b54..1ebea1c 100644
+--- a/src/cascadia/TerminalApp/TerminalPage.h
++++ b/src/cascadia/TerminalApp/TerminalPage.h
+@@ -345,6 +345,7 @@ namespace winrt::TerminalApp::implementation
+         void _DuplicateTab(const Tab& tab);
+ 
+         safe_void_coroutine _ExportTab(const Tab& tab, winrt::hstring filepath);
++        safe_void_coroutine _ExportAllTabs(winrt::hstring folderpath);
+ 
+         winrt::Windows::Foundation::IAsyncAction _HandleCloseTabRequested(winrt::TerminalApp::Tab tab);
+         void _CloseTabAtIndex(uint32_t index);
+diff --git a/src/cascadia/TerminalSettingsModel/ActionAndArgs.cpp b/src/cascadia/TerminalSettingsModel/ActionAndArgs.cpp
+index 6c896ca..d99b134 100644
+--- a/src/cascadia/TerminalSettingsModel/ActionAndArgs.cpp
++++ b/src/cascadia/TerminalSettingsModel/ActionAndArgs.cpp
+@@ -81,6 +81,7 @@ static constexpr std::string_view QuakeModeKey{ "quakeMode" };
+ static constexpr std::string_view FocusPaneKey{ "focusPane" };
+ static constexpr std::string_view OpenSystemMenuKey{ "openSystemMenu" };
+ static constexpr std::string_view ExportBufferKey{ "exportBuffer" };
++static constexpr std::string_view ExportAllBuffersKey{ "exportAllBuffers" };
+ static constexpr std::string_view ClearBufferKey{ "clearBuffer" };
+ static constexpr std::string_view MultipleActionsKey{ "multipleActions" };
+ static constexpr std::string_view QuitKey{ "quit" };
+diff --git a/src/cascadia/TerminalSettingsModel/ActionArgs.cpp b/src/cascadia/TerminalSettingsModel/ActionArgs.cpp
+index 60e9178..b4bff6b 100644
+--- a/src/cascadia/TerminalSettingsModel/ActionArgs.cpp
++++ b/src/cascadia/TerminalSettingsModel/ActionArgs.cpp
+@@ -44,6 +44,7 @@
+ #include "GlobalSummonArgs.g.cpp"
+ #include "FocusPaneArgs.g.cpp"
+ #include "ExportBufferArgs.g.cpp"
++#include "ExportAllBuffersArgs.g.cpp"
+ #include "ClearBufferArgs.g.cpp"
+ #include "MultipleActionsArgs.g.cpp"
+ #include "AdjustOpacityArgs.g.cpp"
+@@ -857,6 +858,20 @@ namespace winrt::Microsoft::Terminal::Settings::Model::implementation
+         }
+     }
+ 
++    winrt::hstring ExportAllBuffersArgs::GenerateName(const winrt::WARC::ResourceContext& context) const
++    {
++        if (!Path().empty())
++        {
++            // "Export all buffers to {path}"
++            return winrt::hstring{ RS_switchable_fmt(L"ExportAllBuffersToPathCommandKey", Path()) };
++        }
++        else
++        {
++            // "Export all buffers"
++            return RS_switchable_(L"ExportAllBuffersCommandKey");
++        }
++    }
++
+     winrt::hstring ClearBufferArgs::GenerateName(const winrt::WARC::ResourceContext& context) const
+     {
+         // "Clear Buffer"
+diff --git a/src/cascadia/TerminalSettingsModel/ActionArgs.h b/src/cascadia/TerminalSettingsModel/ActionArgs.h
+index 45ba2cb..7fda94b 100644
+--- a/src/cascadia/TerminalSettingsModel/ActionArgs.h
++++ b/src/cascadia/TerminalSettingsModel/ActionArgs.h
+@@ -46,6 +46,7 @@
+ #include "GlobalSummonArgs.g.h"
+ #include "FocusPaneArgs.g.h"
+ #include "ExportBufferArgs.g.h"
++#include "ExportAllBuffersArgs.g.h"
+ #include "ClearBufferArgs.g.h"
+ #include "MultipleActionsArgs.g.h"
+ #include "AdjustOpacityArgs.g.h"
+@@ -266,6 +267,10 @@ protected:                                                                  \
+ #define EXPORT_BUFFER_ARGS(X) \
+     X(winrt::hstring, Path, "path", false, ArgTypeHint::FilePath, L"")
+ 
++///////////////////////////////////////////////////////////////////////////////
++#define EXPORT_ALL_BUFFERS_ARGS(X) \
++    X(winrt::hstring, Path, "path", false, ArgTypeHint::FilePath, L"")
++
+ ////////////////////////////////////////////////////////////////////////////////
+ #define CLEAR_BUFFER_ARGS(X) \
+     X(winrt::Microsoft::Terminal::Control::ClearBufferType, Clear, "clear", false, ArgTypeHint::None, winrt::Microsoft::Terminal::Control::ClearBufferType::All)
+@@ -964,6 +969,8 @@ namespace winrt::Microsoft::Terminal::Settings::Model::implementation
+ 
+     ACTION_ARGS_STRUCT(ExportBufferArgs, EXPORT_BUFFER_ARGS);
+ 
++    ACTION_ARGS_STRUCT(ExportAllBuffersArgs, EXPORT_ALL_BUFFERS_ARGS);
++
+     ACTION_ARGS_STRUCT(ClearBufferArgs, CLEAR_BUFFER_ARGS);
+ 
+     struct MultipleActionsArgs : public MultipleActionsArgsT<MultipleActionsArgs>
+@@ -1072,6 +1079,7 @@ namespace winrt::Microsoft::Terminal::Settings::Model::factory_implementation
+     BASIC_FACTORY(PrevTabArgs);
+     BASIC_FACTORY(NextTabArgs);
+     BASIC_FACTORY(ExportBufferArgs);
++    BASIC_FACTORY(ExportAllBuffersArgs);
+     BASIC_FACTORY(ClearBufferArgs);
+     BASIC_FACTORY(MultipleActionsArgs);
+     BASIC_FACTORY(AdjustOpacityArgs);
+diff --git a/src/cascadia/TerminalSettingsModel/ActionArgs.idl b/src/cascadia/TerminalSettingsModel/ActionArgs.idl
+index 67c241e..0aa535f 100644
+--- a/src/cascadia/TerminalSettingsModel/ActionArgs.idl
++++ b/src/cascadia/TerminalSettingsModel/ActionArgs.idl
+@@ -446,6 +446,12 @@ namespace Microsoft.Terminal.Settings.Model
+         String Path { get; };
+     };
+ 
++    [default_interface] runtimeclass ExportAllBuffersArgs : IActionArgs, IActionArgsDescriptorAccess
++    {
++        ExportAllBuffersArgs(String path);
++        String Path { get; };
++    };
++
+     [default_interface] runtimeclass ClearBufferArgs : IActionArgs, IActionArgsDescriptorAccess
+     {
+         ClearBufferArgs(Microsoft.Terminal.Control.ClearBufferType clear);
+diff --git a/src/cascadia/TerminalSettingsModel/ActionMap.cpp b/src/cascadia/TerminalSettingsModel/ActionMap.cpp
+index 062d303..5206019 100644
+--- a/src/cascadia/TerminalSettingsModel/ActionMap.cpp
++++ b/src/cascadia/TerminalSettingsModel/ActionMap.cpp
+@@ -92,6 +92,7 @@ namespace winrt::Microsoft::Terminal::Settings::Model::implementation
+                 { ShortcutAction::EnablePaneReadOnly, USES_RESOURCE(L"EnablePaneReadOnlyCommandKey") },
+                 { ShortcutAction::ExecuteCommandline, USES_RESOURCE(L"ExecuteCommandlineCommandKey") },
+                 { ShortcutAction::ExportBuffer, USES_RESOURCE(L"ExportBuffer") },
++                { ShortcutAction::ExportAllBuffers, USES_RESOURCE(L"ExportAllBuffers") },
+                 { ShortcutAction::ExpandSelectionToWord, USES_RESOURCE(L"ExpandSelectionToWordCommandKey") },
+                 { ShortcutAction::Find, USES_RESOURCE(L"FindCommandKey") },
+                 { ShortcutAction::FindMatch, USES_RESOURCE(L"FindMatch") },
+@@ -263,6 +264,8 @@ namespace winrt::Microsoft::Terminal::Settings::Model::implementation
+             return winrt::make<FocusPaneArgs>();
+         case Model::ShortcutAction::ExportBuffer:
+             return winrt::make<ExportBufferArgs>();
++        case Model::ShortcutAction::ExportAllBuffers:
++            return winrt::make<ExportAllBuffersArgs>();
+         case Model::ShortcutAction::ClearBuffer:
+             return winrt::make<ClearBufferArgs>();
+         case Model::ShortcutAction::MultipleActions:
+diff --git a/src/cascadia/TerminalSettingsModel/AllShortcutActions.h b/src/cascadia/TerminalSettingsModel/AllShortcutActions.h
+index b9855d9..202f9bc 100644
+--- a/src/cascadia/TerminalSettingsModel/AllShortcutActions.h
++++ b/src/cascadia/TerminalSettingsModel/AllShortcutActions.h
+@@ -92,6 +92,7 @@
+     ON_ALL_ACTIONS(FocusPane)               \
+     ON_ALL_ACTIONS(OpenSystemMenu)          \
+     ON_ALL_ACTIONS(ExportBuffer)            \
++    ON_ALL_ACTIONS(ExportAllBuffers)        \
+     ON_ALL_ACTIONS(ClearBuffer)             \
+     ON_ALL_ACTIONS(MultipleActions)         \
+     ON_ALL_ACTIONS(Quit)                    \
+@@ -152,6 +153,7 @@
+     ON_ALL_ACTIONS_WITH_ARGS(ToggleCommandPalette) \
+     ON_ALL_ACTIONS_WITH_ARGS(FocusPane)            \
+     ON_ALL_ACTIONS_WITH_ARGS(ExportBuffer)         \
++    ON_ALL_ACTIONS_WITH_ARGS(ExportAllBuffers)     \
+     ON_ALL_ACTIONS_WITH_ARGS(ClearBuffer)          \
+     ON_ALL_ACTIONS_WITH_ARGS(MultipleActions)      \
+     ON_ALL_ACTIONS_WITH_ARGS(AdjustOpacity)        \
+diff --git a/src/cascadia/TerminalSettingsModel/Resources/en-US/Resources.resw b/src/cascadia/TerminalSettingsModel/Resources/en-US/Resources.resw
+index 7e20657..fec2ee1 100644
+--- a/src/cascadia/TerminalSettingsModel/Resources/en-US/Resources.resw
++++ b/src/cascadia/TerminalSettingsModel/Resources/en-US/Resources.resw
+@@ -542,6 +542,14 @@
+   <data name="ExportBufferCommandKey" xml:space="preserve">
+     <value>Export text</value>
+   </data>
++  <data name="ExportAllBuffersToPathCommandKey" xml:space="preserve">
++    <value>Export all buffers to {0}</value>
++    <comment>{0} will be replaced with a user-specified folder path</comment>
++  </data>
++  <data name="ExportAllBuffersCommandKey" xml:space="preserve">
++    <value>Export all buffers</value>
++    <comment>A command to export the text buffers of all tabs and panes to separate text files</comment>
++  </data>
+   <data name="ClearAllCommandKey" xml:space="preserve">
+     <value>Clear buffer</value>
+     <comment>A command to clear the entirety of the Terminal output buffer</comment>
+@@ -779,6 +787,9 @@
+   <data name="ExportBuffer" xml:space="preserve">
+     <value>Export buffer</value>
+   </data>
++  <data name="ExportAllBuffers" xml:space="preserve">
++    <value>Export all buffers</value>
++  </data>
+   <data name="ClearBuffer" xml:space="preserve">
+     <value>Clear buffer</value>
+   </data>
+diff --git a/src/cascadia/TerminalSettingsModel/defaults.json b/src/cascadia/TerminalSettingsModel/defaults.json
+index 9d9474c..3bd15d6 100644
+--- a/src/cascadia/TerminalSettingsModel/defaults.json
++++ b/src/cascadia/TerminalSettingsModel/defaults.json
+@@ -648,6 +648,7 @@
+         { "command": "scrollToBottom", "id": "Terminal.ScrollToBottom" },
+         { "command": { "action": "clearBuffer", "clear": "all" }, "id": "Terminal.ClearBuffer" },
+         { "command": "exportBuffer", "id": "Terminal.ExportBuffer" },
++        { "command": "exportAllBuffers", "id": "Terminal.ExportAllBuffers" },
+ 
+         // Visual Adjustments
+         { "command": { "action": "adjustFontSize", "delta": 1 }, "id": "Terminal.IncreaseFontSize" },
